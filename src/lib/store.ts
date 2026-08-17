@@ -1,78 +1,67 @@
-import { GoogleSpreadsheet } from "google-spreadsheet";
-import { JWT } from "google-auth-library";
+import { put, head } from "@vercel/blob";
 import type { AvailabilityData } from "@/types";
 
-const SHEET_ID = process.env.GOOGLE_SHEETS_ID;
-const CREDS = process.env.GOOGLE_SHEETS_CREDS;
+const BLOB_PATH = "availability.json";
+const isProduction = process.env.NODE_ENV === "production";
 
-if (!SHEET_ID || !CREDS) {
-  throw new Error("Missing GOOGLE_SHEETS_ID or GOOGLE_SHEETS_CREDS env vars");
+async function getLocalPath() {
+  const path = await import("path");
+  const DATA_DIR = path.join(process.cwd(), "data");
+  return path.join(DATA_DIR, "availability.json");
 }
 
-const creds = JSON.parse(CREDS) as {
-  client_email: string;
-  private_key: string;
-};
-
-async function getDoc() {
-  const auth = new JWT({
-    email: creds.client_email,
-    key: creds.private_key,
-    scopes: ["https://www.googleapis.com/auth/spreadsheets"],
-  });
-
-  const doc = new GoogleSpreadsheet(SHEET_ID, auth);
-  await doc.loadInfo();
-  return doc;
+async function ensureLocalDir() {
+  const path = await import("path");
+  const { promises: fs } = await import("fs");
+  const DATA_DIR = path.join(process.cwd(), "data");
+  await fs.mkdir(DATA_DIR, { recursive: true });
 }
 
 export async function readAvailability(): Promise<AvailabilityData> {
-  try {
-    const doc = await getDoc();
-    const sheet = doc.sheetsByIndex[0];
-    const rows = await sheet.getRows();
-
-    const data: AvailabilityData = {};
-    for (const row of rows) {
-      const weekendId = row.get("weekendId");
-      const personId = row.get("personId");
-      const going = row.get("going") === "true";
-      const note = row.get("note") || undefined;
-      const updatedAt = row.get("updatedAt");
-
-      if (weekendId && personId) {
-        if (!data[weekendId]) data[weekendId] = {};
-        data[weekendId][personId] = { going, note, updatedAt };
-      }
+  if (!isProduction && process.env.BLOB_READ_WRITE_TOKEN === undefined) {
+    // Modo desarrollo: leer siempre del archivo (sin caché en memoria)
+    try {
+      await ensureLocalDir();
+      const { promises: fs } = await import("fs");
+      const filePath = await getLocalPath();
+      const raw = await fs.readFile(filePath, "utf-8");
+      return JSON.parse(raw) as AvailabilityData;
+    } catch {
+      return {};
     }
-    return data;
+  }
+
+  // Modo Vercel: usar Blob storage
+  try {
+    const info = await head(BLOB_PATH);
+    const res = await fetch(info.url, { cache: "no-store" });
+    return (await res.json()) as AvailabilityData;
   } catch {
     return {};
   }
 }
 
 export async function writeAvailability(data: AvailabilityData): Promise<void> {
-  const doc = await getDoc();
-  const sheet = doc.sheetsByIndex[0];
-
-  // Borra todas las filas excepto el header
-  const rows = await sheet.getRows();
-  for (const row of rows) {
-    await row.delete();
-  }
-
-  // Agrega las nuevas filas
-  for (const [weekendId, people] of Object.entries(data)) {
-    for (const [personId, entry] of Object.entries(people)) {
-      await sheet.addRow({
-        weekendId,
-        personId,
-        going: entry.going ? "true" : "false",
-        note: entry.note || "",
-        updatedAt: entry.updatedAt,
-      });
+  if (!isProduction && process.env.BLOB_READ_WRITE_TOKEN === undefined) {
+    // Modo desarrollo: escribir siempre al archivo
+    const { promises: fs } = await import("fs");
+    try {
+      await ensureLocalDir();
+      const filePath = await getLocalPath();
+      await fs.writeFile(filePath, JSON.stringify(data, null, 2), "utf-8");
+    } catch (err) {
+      console.error("Error writing to local file:", err);
     }
+    return;
   }
+
+  // Modo Vercel: usar Blob storage
+  await put(BLOB_PATH, JSON.stringify(data, null, 2), {
+    access: "private",
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    contentType: "application/json",
+  });
 }
 
 export async function setEntry(
