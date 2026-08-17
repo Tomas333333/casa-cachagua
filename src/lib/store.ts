@@ -1,67 +1,76 @@
-import { put, head } from "@vercel/blob";
+import { sql } from "@vercel/postgres";
 import type { AvailabilityData } from "@/types";
 
-const BLOB_PATH = "availability.json";
 const isProduction = process.env.NODE_ENV === "production";
 
-async function getLocalPath() {
-  const path = await import("path");
-  const DATA_DIR = path.join(process.cwd(), "data");
-  return path.join(DATA_DIR, "availability.json");
-}
+// En desarrollo, usamos almacenamiento en memoria para evitar dependencias de DB
+let devData: AvailabilityData = {};
 
-async function ensureLocalDir() {
-  const path = await import("path");
-  const { promises: fs } = await import("fs");
-  const DATA_DIR = path.join(process.cwd(), "data");
-  await fs.mkdir(DATA_DIR, { recursive: true });
+async function initDb() {
+  // Solo en producción, crea la tabla si no existe
+  if (!isProduction) return;
+
+  try {
+    await sql`
+      CREATE TABLE IF NOT EXISTS availability (
+        id SERIAL PRIMARY KEY,
+        weekend_id TEXT NOT NULL,
+        person_id TEXT NOT NULL,
+        going BOOLEAN NOT NULL,
+        note TEXT,
+        updated_at TIMESTAMP NOT NULL,
+        UNIQUE(weekend_id, person_id)
+      );
+    `;
+  } catch (err) {
+    // Tabla puede ya existir
+    console.log("Table init:", err);
+  }
 }
 
 export async function readAvailability(): Promise<AvailabilityData> {
-  if (!isProduction && process.env.BLOB_READ_WRITE_TOKEN === undefined) {
-    // Modo desarrollo: leer siempre del archivo (sin caché en memoria)
-    try {
-      await ensureLocalDir();
-      const { promises: fs } = await import("fs");
-      const filePath = await getLocalPath();
-      const raw = await fs.readFile(filePath, "utf-8");
-      return JSON.parse(raw) as AvailabilityData;
-    } catch {
-      return {};
-    }
+  if (!isProduction) {
+    // Modo desarrollo: usar memoria
+    return devData;
   }
 
-  // Modo Vercel: usar Blob storage
+  // Modo producción: leer de Postgres
   try {
-    const info = await head(BLOB_PATH);
-    const res = await fetch(info.url, { cache: "no-store" });
-    return (await res.json()) as AvailabilityData;
-  } catch {
+    await initDb();
+
+    const result = await sql`SELECT * FROM availability;`;
+    const data: AvailabilityData = {};
+
+    for (const row of result.rows) {
+      const weekendId = row.weekend_id as string;
+      const personId = row.person_id as string;
+
+      if (!data[weekendId]) data[weekendId] = {};
+      data[weekendId][personId] = {
+        going: row.going as boolean,
+        note: (row.note as string) || undefined,
+        updatedAt: typeof row.updated_at === 'string'
+          ? row.updated_at
+          : (row.updated_at as Date).toISOString(),
+      };
+    }
+
+    return data;
+  } catch (err) {
+    console.error("Error reading availability:", err);
     return {};
   }
 }
 
 export async function writeAvailability(data: AvailabilityData): Promise<void> {
-  if (!isProduction && process.env.BLOB_READ_WRITE_TOKEN === undefined) {
-    // Modo desarrollo: escribir siempre al archivo
-    const { promises: fs } = await import("fs");
-    try {
-      await ensureLocalDir();
-      const filePath = await getLocalPath();
-      await fs.writeFile(filePath, JSON.stringify(data, null, 2), "utf-8");
-    } catch (err) {
-      console.error("Error writing to local file:", err);
-    }
+  if (!isProduction) {
+    // Modo desarrollo: guardar en memoria
+    devData = data;
     return;
   }
 
-  // Modo Vercel: usar Blob storage
-  await put(BLOB_PATH, JSON.stringify(data, null, 2), {
-    access: "private",
-    addRandomSuffix: false,
-    allowOverwrite: true,
-    contentType: "application/json",
-  });
+  // Modo producción: este método no se usa directamente con Postgres
+  // Los cambios se hacen en setEntry
 }
 
 export async function setEntry(
@@ -70,20 +79,48 @@ export async function setEntry(
   going: boolean,
   note: string | undefined
 ): Promise<AvailabilityData> {
-  const data = await readAvailability();
-  if (!data[weekendId]) data[weekendId] = {};
+  if (!isProduction) {
+    // Modo desarrollo: actualizar memoria
+    if (!devData[weekendId]) devData[weekendId] = {};
 
-  if (!going && !note) {
-    delete data[weekendId][personId];
-    if (Object.keys(data[weekendId]).length === 0) delete data[weekendId];
-  } else {
-    data[weekendId][personId] = {
-      going,
-      note: note || undefined,
-      updatedAt: new Date().toISOString(),
-    };
+    if (!going && !note) {
+      delete devData[weekendId][personId];
+      if (Object.keys(devData[weekendId]).length === 0) delete devData[weekendId];
+    } else {
+      devData[weekendId][personId] = {
+        going,
+        note: note || undefined,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    return devData;
   }
 
-  await writeAvailability(data);
-  return data;
+  // Modo producción: Postgres (transactional)
+  try {
+    await initDb();
+
+    if (!going && !note) {
+      // Eliminar entrada
+      await sql`
+        DELETE FROM availability
+        WHERE weekend_id = ${weekendId} AND person_id = ${personId};
+      `;
+    } else {
+      // Insertar o actualizar (UPSERT)
+      await sql`
+        INSERT INTO availability (weekend_id, person_id, going, note, updated_at)
+        VALUES (${weekendId}, ${personId}, ${going}, ${note || null}, NOW())
+        ON CONFLICT (weekend_id, person_id)
+        DO UPDATE SET going = ${going}, note = ${note || null}, updated_at = NOW();
+      `;
+    }
+
+    // Retornar datos actualizados
+    return await readAvailability();
+  } catch (err) {
+    console.error("Error setting entry:", err);
+    throw err;
+  }
 }
