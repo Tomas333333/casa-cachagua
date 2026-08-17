@@ -1,9 +1,8 @@
-export type PersonId = "mama" | "papa" | "lucas" | "tomas" | "mariagracia";
+export type PersonId = "mama" | "papa" | "lucas" | "tomas" | "mariagracia" | "benjamin";
 
 export interface Person {
   id: PersonId;
   name: string;
-  // Tailwind color classes kept together so each person has one consistent look
   color: {
     bg: string;
     text: string;
@@ -37,6 +36,11 @@ export const PEOPLE: Person[] = [
     id: "mariagracia",
     name: "María Gracia",
     color: { bg: "bg-violet-100", text: "text-violet-800", ring: "ring-violet-400", dot: "bg-violet-500" },
+  },
+  {
+    id: "benjamin",
+    name: "Benjamin",
+    color: { bg: "bg-cyan-100", text: "text-cyan-800", ring: "ring-cyan-400", dot: "bg-cyan-500" },
   },
 ];
 
