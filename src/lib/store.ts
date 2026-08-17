@@ -9,7 +9,10 @@ if (!SHEET_ID || !CREDS) {
   throw new Error("Missing GOOGLE_SHEETS_ID or GOOGLE_SHEETS_CREDS env vars");
 }
 
-const creds = JSON.parse(CREDS);
+const creds = JSON.parse(CREDS) as {
+  client_email: string;
+  private_key: string;
+};
 
 async function getDoc() {
   const auth = new JWT({
