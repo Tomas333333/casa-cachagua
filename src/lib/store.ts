@@ -1,25 +1,75 @@
-import { put, head } from "@vercel/blob";
+import { GoogleSpreadsheet } from "google-spreadsheet";
+import { JWT } from "google-auth-library";
 import type { AvailabilityData } from "@/types";
 
-const BLOB_PATH = "availability.json";
+const SHEET_ID = process.env.GOOGLE_SHEETS_ID;
+const CREDS = process.env.GOOGLE_SHEETS_CREDS;
+
+if (!SHEET_ID || !CREDS) {
+  throw new Error("Missing GOOGLE_SHEETS_ID or GOOGLE_SHEETS_CREDS env vars");
+}
+
+const creds = JSON.parse(CREDS);
+
+async function getDoc() {
+  const auth = new JWT({
+    email: creds.client_email,
+    key: creds.private_key,
+    scopes: ["https://www.googleapis.com/auth/spreadsheets"],
+  });
+
+  const doc = new GoogleSpreadsheet(SHEET_ID, auth);
+  await doc.loadInfo();
+  return doc;
+}
 
 export async function readAvailability(): Promise<AvailabilityData> {
   try {
-    const info = await head(BLOB_PATH);
-    const res = await fetch(info.url, { cache: "no-store" });
-    return (await res.json()) as AvailabilityData;
+    const doc = await getDoc();
+    const sheet = doc.sheetsByIndex[0];
+    const rows = await sheet.getRows();
+
+    const data: AvailabilityData = {};
+    for (const row of rows) {
+      const weekendId = row.get("weekendId");
+      const personId = row.get("personId");
+      const going = row.get("going") === "true";
+      const note = row.get("note") || undefined;
+      const updatedAt = row.get("updatedAt");
+
+      if (weekendId && personId) {
+        if (!data[weekendId]) data[weekendId] = {};
+        data[weekendId][personId] = { going, note, updatedAt };
+      }
+    }
+    return data;
   } catch {
     return {};
   }
 }
 
 export async function writeAvailability(data: AvailabilityData): Promise<void> {
-  await put(BLOB_PATH, JSON.stringify(data, null, 2), {
-    access: "private",
-    addRandomSuffix: false,
-    allowOverwrite: true,
-    contentType: "application/json",
-  });
+  const doc = await getDoc();
+  const sheet = doc.sheetsByIndex[0];
+
+  // Borra todas las filas excepto el header
+  const rows = await sheet.getRows();
+  for (const row of rows) {
+    await row.delete();
+  }
+
+  // Agrega las nuevas filas
+  for (const [weekendId, people] of Object.entries(data)) {
+    for (const [personId, entry] of Object.entries(people)) {
+      await sheet.addRow({
+        weekendId,
+        personId,
+        going: entry.going ? "true" : "false",
+        note: entry.note || "",
+        updatedAt: entry.updatedAt,
+      });
+    }
+  }
 }
 
 export async function setEntry(
