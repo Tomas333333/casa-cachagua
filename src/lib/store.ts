@@ -15,7 +15,7 @@ export async function readAvailability(): Promise<AvailabilityData> {
 
 export async function writeAvailability(data: AvailabilityData): Promise<void> {
   await put(BLOB_PATH, JSON.stringify(data, null, 2), {
-    access: "public",
+    access: "private",
     addRandomSuffix: false,
     allowOverwrite: true,
     contentType: "application/json",
